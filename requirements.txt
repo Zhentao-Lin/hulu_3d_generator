@@ -1,0 +1,5 @@
+PyQt5>=5.15.0
+numpy>=1.21.0
+matplotlib>=3.6.0
+# Optional OpenGL preview: pip install PyOpenGL PyOpenGL-accelerate
+# Then set HULU_USE_OPENGL=1 before running main.py
