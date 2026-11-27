@@ -7,18 +7,25 @@ from typing import Optional, Tuple
 
 import numpy as np
 from OpenGL.GL import (
+    GL_AMBIENT,
+    GL_AMBIENT_AND_DIFFUSE,
     GL_COLOR_BUFFER_BIT,
     GL_COLOR_MATERIAL,
     GL_DEPTH_BUFFER_BIT,
     GL_DEPTH_TEST,
+    GL_DIFFUSE,
+    GL_FRONT_AND_BACK,
     GL_LIGHT0,
+    GL_LIGHT1,
     GL_LIGHTING,
     GL_LINES,
     GL_MODELVIEW,
     GL_NORMALIZE,
     GL_POSITION,
     GL_PROJECTION,
+    GL_SHININESS,
     GL_SMOOTH,
+    GL_SPECULAR,
     GL_TRIANGLES,
     glBegin,
     glClear,
@@ -29,16 +36,17 @@ from OpenGL.GL import (
     glEnd,
     glLightfv,
     glLoadIdentity,
+    glMaterialfv,
     glMatrixMode,
     glNormal3fv,
     glPopMatrix,
     glPushMatrix,
     glRotatef,
+    glShadeModel,
     glTranslatef,
     glVertex3fv,
     glViewport,
     glColorMaterial,
-    glShadeModel,
 )
 from OpenGL.GLU import gluLookAt, gluPerspective
 from PyQt5.QtCore import Qt, QPoint
@@ -52,14 +60,15 @@ class GourdGLWidget(QOpenGLWidget):
     def __init__(self, parent=None):
         fmt = QSurfaceFormat()
         fmt.setDepthBufferSize(24)
-        fmt.setSamples(4)
+        fmt.setSamples(8)
+        fmt.setVersion(2, 1)
         QSurfaceFormat.setDefaultFormat(fmt)
         super().__init__(parent)
         self._vertices: Optional[np.ndarray] = None
         self._faces: Optional[np.ndarray] = None
         self._normals: Optional[np.ndarray] = None
-        self._yaw = 25.0
-        self._pitch = -12.0
+        self._yaw = 58.0
+        self._pitch = 8.0
         self._distance = 320.0
         self._pan_x = 0.0
         self._pan_y = 0.0
@@ -73,8 +82,8 @@ class GourdGLWidget(QOpenGLWidget):
         self._faces = faces
         self._normals = compute_vertex_normals(vertices, faces)
         if vertices.size:
-            ymin, ymax = float(vertices[:, 1].min()), float(vertices[:, 1].max())
-            self._distance = max(ymax - ymin, 50.0) * 2.2
+            extent = float(np.max(vertices.max(axis=0) - vertices.min(axis=0)))
+            self._distance = max(extent, 50.0) * 1.85
         self.update()
 
     def set_wireframe(self, enabled: bool) -> None:
@@ -82,33 +91,43 @@ class GourdGLWidget(QOpenGLWidget):
         self.update()
 
     def reset_view(self) -> None:
-        self._yaw = 25.0
-        self._pitch = -12.0
+        self._yaw = 58.0
+        self._pitch = 8.0
         self._pan_x = 0.0
         self._pan_y = 0.0
         if self._vertices is not None and self._vertices.size:
-            ymin, ymax = float(self._vertices[:, 1].min()), float(self._vertices[:, 1].max())
-            self._distance = max(ymax - ymin, 50.0) * 2.2
+            extent = float(np.max(self._vertices.max(axis=0) - self._vertices.min(axis=0)))
+            self._distance = max(extent, 50.0) * 1.85
         self.update()
 
     def initializeGL(self) -> None:
-        glClearColor(0.12, 0.14, 0.18, 1.0)
+        glClearColor(0.78, 0.82, 0.86, 1.0)
         glEnable(GL_DEPTH_TEST)
         glEnable(GL_LIGHTING)
         glEnable(GL_LIGHT0)
+        glEnable(GL_LIGHT1)
         glEnable(GL_NORMALIZE)
         glEnable(GL_COLOR_MATERIAL)
+        glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE)
         glShadeModel(GL_SMOOTH)
-        glLightfv(GL_LIGHT0, GL_POSITION, (1.2, 1.5, 2.0, 0.0))
-        glLightfv(GL_LIGHT0, GL_AMBIENT, (0.25, 0.25, 0.28, 1.0))
-        glLightfv(GL_LIGHT0, GL_DIFFUSE, (0.85, 0.82, 0.78, 1.0))
+
+        glLightfv(GL_LIGHT0, GL_POSITION, (0.4, 0.85, 1.2, 0.0))
+        glLightfv(GL_LIGHT0, GL_AMBIENT, (0.22, 0.22, 0.24, 1.0))
+        glLightfv(GL_LIGHT0, GL_DIFFUSE, (0.92, 0.88, 0.82, 1.0))
+        glLightfv(GL_LIGHT1, GL_POSITION, (-1.0, 0.3, 0.6, 0.0))
+        glLightfv(GL_LIGHT1, GL_DIFFUSE, (0.35, 0.32, 0.30, 1.0))
+
+        glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, (0.55, 0.42, 0.24, 1.0))
+        glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, (0.88, 0.70, 0.45, 1.0))
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, (0.12, 0.10, 0.08, 1.0))
+        glMaterialfv(GL_FRONT_AND_BACK, GL_SHININESS, (18.0,))
 
     def resizeGL(self, w: int, h: int) -> None:
         glViewport(0, 0, max(1, w), max(1, h))
         glMatrixMode(GL_PROJECTION)
         glLoadIdentity()
         aspect = w / max(h, 1)
-        gluPerspective(45.0, aspect, 1.0, 5000.0)
+        gluPerspective(42.0, aspect, 1.0, 5000.0)
         glMatrixMode(GL_MODELVIEW)
 
     def paintGL(self) -> None:
@@ -128,17 +147,15 @@ class GourdGLWidget(QOpenGLWidget):
         )
         glTranslatef(self._pan_x, self._pan_y, 0.0)
 
-        self._draw_axes()
         if self._vertices is None or self._faces is None:
             return
 
-        glPushMatrix()
-        glColor3f(0.72, 0.55, 0.28)
         if self._show_wireframe:
             glDisable(GL_LIGHTING)
-            glColor3f(0.4, 0.75, 0.95)
+            glColor3f(0.36, 0.30, 0.22)
             glBegin(GL_LINES)
-            for tri in self._faces:
+            step = max(1, len(self._faces) // 4000)
+            for tri in self._faces[::step]:
                 for i in range(3):
                     a, b = tri[i], tri[(i + 1) % 3]
                     glVertex3fv(self._vertices[a])
@@ -153,7 +170,6 @@ class GourdGLWidget(QOpenGLWidget):
                         glNormal3fv(self._normals[idx])
                     glVertex3fv(self._vertices[idx])
             glEnd()
-        glPopMatrix()
 
     def _center_target(self) -> Tuple[float, float, float]:
         if self._vertices is None or not self._vertices.size:
@@ -162,24 +178,6 @@ class GourdGLWidget(QOpenGLWidget):
         maxs = self._vertices.max(axis=0)
         c = (mins + maxs) * 0.5
         return float(c[0]), float(c[1]), float(c[2])
-
-    def _draw_axes(self) -> None:
-        if self._vertices is None:
-            return
-        h = float(self._vertices[:, 1].max()) * 0.15
-        glDisable(GL_LIGHTING)
-        glBegin(GL_LINES)
-        glColor3f(0.9, 0.35, 0.35)
-        glVertex3f(0, 0, 0)
-        glVertex3f(h, 0, 0)
-        glColor3f(0.35, 0.9, 0.4)
-        glVertex3f(0, 0, 0)
-        glVertex3f(0, h * 3, 0)
-        glColor3f(0.4, 0.5, 0.95)
-        glVertex3f(0, 0, 0)
-        glVertex3f(0, 0, h)
-        glEnd()
-        glEnable(GL_LIGHTING)
 
     def mousePressEvent(self, event) -> None:
         self._last_pos = event.pos()
@@ -194,12 +192,12 @@ class GourdGLWidget(QOpenGLWidget):
             self._pitch += delta.y() * 0.35
             self._pitch = float(np.clip(self._pitch, -89.0, 89.0))
         elif event.buttons() & Qt.RightButton:
-            self._pan_x += delta.x() * 0.3
-            self._pan_y -= delta.y() * 0.3
+            self._pan_x += delta.x() * 0.25
+            self._pan_y -= delta.y() * 0.25
         self.update()
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
         self._distance *= 0.9 if delta > 0 else 1.1
-        self._distance = float(np.clip(self._distance, 40.0, 2000.0))
+        self._distance = float(np.clip(self._distance, 40.0, 2500.0))
         self.update()

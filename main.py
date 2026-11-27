@@ -2,8 +2,27 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+from typing import Optional, Type
+
+import numpy as np
+
+
+def _configure_pyqt_windows() -> None:
+    """Use pip PyQt5's Qt DLLs/plugins (avoid mixing with Conda Library\\plugins)."""
+    if sys.platform != "win32":
+        return
+    import PyQt5
+
+    qt_root = Path(PyQt5.__file__).resolve().parent / "Qt5"
+    os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(qt_root / "plugins" / "platforms")
+    if hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(str(qt_root / "bin"))
+
+
+_configure_pyqt_windows()
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
@@ -25,19 +44,29 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-import os
-
-from gourd_geometry import GourdParams, export_obj, export_stl, revolve_mesh
+from gourd_geometry import GourdParams, export_obj, export_stl, revolve_mesh, waist_metrics
 from preview_mpl import GourdMplWidget
+from reference_fit import fit_gourd_params
 
-_USE_OPENGL = os.environ.get("HULU_USE_OPENGL", "").lower() in ("1", "true", "yes")
-if _USE_OPENGL:
+
+def opengl_available() -> bool:
     try:
-        from gl_widget import GourdGLWidget as _PreviewWidget
+        import OpenGL.GL  # noqa: F401
+        from gl_widget import GourdGLWidget  # noqa: F401
+
+        return True
     except ImportError:
-        _PreviewWidget = GourdMplWidget
-else:
-    _PreviewWidget = GourdMplWidget
+        return False
+
+
+def _preview_widget_class() -> Type[QWidget]:
+    """Prefer OpenGL; set HULU_USE_OPENGL=0 to force Matplotlib."""
+    force_mpl = os.environ.get("HULU_USE_OPENGL", "").lower() in ("0", "false", "no")
+    if not force_mpl and opengl_available():
+        from gl_widget import GourdGLWidget
+
+        return GourdGLWidget
+    return GourdMplWidget
 
 
 def _spin(
@@ -57,23 +86,33 @@ def _spin(
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, preview_cls: Type[QWidget]):
         super().__init__()
         self.setWindowTitle("葫芦 3D 模型生成器")
         self.resize(1100, 720)
 
         self.params = GourdParams()
-        self.preview = _PreviewWidget()
+        self._preview_mpl_cls = GourdMplWidget
+        self._preview_gl_cls: Optional[Type[QWidget]] = None
+        if opengl_available():
+            from gl_widget import GourdGLWidget
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(self._build_control_panel())
-        splitter.addWidget(self.preview)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([340, 760])
-        self.setCentralWidget(splitter)
+            self._preview_gl_cls = GourdGLWidget
+
+        self._last_verts: Optional[np.ndarray] = None
+        self._last_faces: Optional[np.ndarray] = None
+        self.preview = preview_cls()
+
+        self._splitter = QSplitter(Qt.Horizontal)
+        self._splitter.addWidget(self._build_control_panel())
+        self._splitter.addWidget(self.preview)
+        self._splitter.setStretchFactor(0, 0)
+        self._splitter.setStretchFactor(1, 1)
+        self._splitter.setSizes([340, 760])
+        self.setCentralWidget(self._splitter)
 
         self._wire_cb.stateChanged.connect(lambda _: self.preview.set_wireframe(self._wire_cb.isChecked()))
+        self._last_height = float(self.params.height)
         self._connect_param_signals()
         self._rebuild_mesh()
 
@@ -93,27 +132,48 @@ class MainWindow(QMainWindow):
         size_form.addRow("总高度", self._height)
         form_outer.addWidget(size_box)
 
-        body_box = QGroupBox("球腹与细腰")
-        body_form = QFormLayout(body_box)
+        lower_box = QGroupBox("① 下肚球（实体）")
+        lower_form = QFormLayout(lower_box)
         self._lower_r = _spin(10, 120, self.params.lower_radius, 1, 2)
-        self._upper_r = _spin(10, 120, self.params.upper_radius, 1, 2)
-        self._waist_r = _spin(5, 80, self.params.waist_radius, 1, 1)
-        self._lower_c = _spin(0.12, 0.45, self.params.lower_center, 2, 0.02)
-        self._upper_c = _spin(0.55, 0.88, self.params.upper_center, 2, 0.02)
-        self._sharp = _spin(0.8, 6.0, self.params.waist_sharpness, 2, 0.1)
-        body_form.addRow("下肚半径", self._lower_r)
-        body_form.addRow("上肚半径", self._upper_r)
-        body_form.addRow("细腰半径", self._waist_r)
-        body_form.addRow("下肚位置 (0–1)", self._lower_c)
-        body_form.addRow("上肚位置 (0–1)", self._upper_c)
-        body_form.addRow("腰线锐度", self._sharp)
-        form_outer.addWidget(body_box)
+        self._lower_c = _spin(0.20, 0.42, self.params.lower_center, 2, 0.02)
+        lower_form.addRow("下肚半径", self._lower_r)
+        lower_form.addRow("球心高度 (0–1)", self._lower_c)
+        form_outer.addWidget(lower_box)
 
-        neck_box = QGroupBox("瓶口 / 颈")
+        upper_box = QGroupBox("② 上肚球（实体）")
+        upper_form = QFormLayout(upper_box)
+        self._upper_r = _spin(10, 120, self.params.upper_radius, 1, 2)
+        self._upper_c = _spin(0.46, 0.62, self.params.upper_center, 2, 0.02)
+        upper_form.addRow("上肚半径", self._upper_r)
+        upper_form.addRow("球心高度 (0–1)", self._upper_c)
+        form_outer.addWidget(upper_box)
+
+        waist_box = QGroupBox("细腰（①∩② 自动产生）")
+        waist_form = QFormLayout(waist_box)
+        self._waist_info = QLabel("—")
+        self._waist_info.setStyleSheet("color: #444;")
+        waist_form.addRow("实测细腰", self._waist_info)
+        form_outer.addWidget(waist_box)
+
+        preset_btn = QPushButton("参考实拍葫芦（默认）")
+        preset_btn.clicked.connect(self._apply_decorative_preset)
+        fit_btn = QPushButton("从图片拟合参数…")
+        fit_btn.clicked.connect(self._fit_params_from_image)
+        form_outer.addWidget(preset_btn)
+        form_outer.addWidget(fit_btn)
+
+        self._auto_center_cb = QCheckBox("自动球心（按半径摆放，推荐）")
+        self._auto_center_cb.setChecked(self.params.auto_sphere_layout)
+        self._auto_center_cb.stateChanged.connect(self._rebuild_mesh)
+        form_outer.addWidget(self._auto_center_cb)
+
+        neck_box = QGroupBox("③ 颈台（圆锥 · 与上肚交集）")
         neck_form = QFormLayout(neck_box)
-        self._neck_r = _spin(2, 40, self.params.neck_radius, 1, 1)
-        self._neck_len = _spin(5, 120, self.params.neck_length, 1, 2)
-        neck_form.addRow("颈口半径", self._neck_r)
+        self._neck_r = _spin(2, 40, self.params.neck_radius, 1, 0.5)
+        self._neck_top = _spin(1.5, 30, self.params.neck_top_radius, 1, 0.5)
+        self._neck_len = _spin(8, 120, self.params.neck_length, 1, 2)
+        neck_form.addRow("颈根半径", self._neck_r)
+        neck_form.addRow("顶口半径", self._neck_top)
         neck_form.addRow("颈长", self._neck_len)
         form_outer.addWidget(neck_box)
 
@@ -136,13 +196,21 @@ class MainWindow(QMainWindow):
         self._wire_cb = QCheckBox("线框预览")
         layout.addWidget(self._wire_cb)
 
+        self._gl_cb = QCheckBox("OpenGL 高清预览")
+        self._gl_cb.setChecked(self._preview_gl_cls is not None and isinstance(self.preview, self._preview_gl_cls))
+        self._gl_cb.setEnabled(self._preview_gl_cls is not None)
+        if self._preview_gl_cls is None:
+            self._gl_cb.setToolTip("需安装：pip install PyOpenGL PyOpenGL-accelerate")
+        self._gl_cb.stateChanged.connect(self._on_toggle_opengl)
+        layout.addWidget(self._gl_cb)
+
         hint = QLabel("左键旋转 · 右键平移 · 滚轮缩放")
         hint.setStyleSheet("color: #666;")
         layout.addWidget(hint)
 
         btn_row = QHBoxLayout()
         reset_btn = QPushButton("重置视角")
-        reset_btn.clicked.connect(self.preview.reset_view)
+        reset_btn.clicked.connect(self._reset_preview_view)
         btn_row.addWidget(reset_btn)
         layout.addLayout(btn_row)
 
@@ -157,42 +225,138 @@ class MainWindow(QMainWindow):
 
         return root
 
+    def _mm_dimension_spins(self) -> tuple:
+        return (self._lower_r, self._upper_r, self._neck_r, self._neck_top, self._neck_len)
+
     def _connect_param_signals(self) -> None:
+        self._height.valueChanged.connect(self._on_height_changed)
         for w in (
-            self._height,
             self._lower_r,
             self._upper_r,
-            self._waist_r,
             self._lower_c,
             self._upper_c,
-            self._sharp,
             self._neck_r,
+            self._neck_top,
             self._neck_len,
         ):
             w.valueChanged.connect(self._rebuild_mesh)
         self._radial.valueChanged.connect(self._rebuild_mesh)
         self._profile.valueChanged.connect(self._rebuild_mesh)
 
+    def _on_height_changed(self, new_height: float) -> None:
+        prev = self._last_height
+        if prev > 1e-6 and abs(new_height - prev) > 1e-9:
+            ratio = new_height / prev
+            for w in self._mm_dimension_spins():
+                w.blockSignals(True)
+                w.setValue(w.value() * ratio)
+                w.blockSignals(False)
+        self._last_height = float(new_height)
+        self._rebuild_mesh()
+
     def _read_params(self) -> GourdParams:
         return GourdParams(
             height=self._height.value(),
             lower_radius=self._lower_r.value(),
             upper_radius=self._upper_r.value(),
-            waist_radius=self._waist_r.value(),
             neck_radius=self._neck_r.value(),
+            neck_top_radius=self._neck_top.value(),
             neck_length=self._neck_len.value(),
             lower_center=self._lower_c.value(),
             upper_center=self._upper_c.value(),
-            waist_sharpness=self._sharp.value(),
+            auto_sphere_layout=self._auto_center_cb.isChecked(),
             radial_segments=self._radial.value(),
             profile_segments=self._profile.value(),
         ).clamp()
 
     def _rebuild_mesh(self) -> None:
         self.params = self._read_params()
+        if self.params.auto_sphere_layout:
+            self._lower_c.blockSignals(True)
+            self._upper_c.blockSignals(True)
+            try:
+                self._lower_c.setValue(self.params.lower_center)
+                self._upper_c.setValue(self.params.upper_center)
+            finally:
+                self._lower_c.blockSignals(False)
+                self._upper_c.blockSignals(False)
         verts, faces = revolve_mesh(self.params)
         self.preview.set_mesh(verts, faces)
         self._last_verts, self._last_faces = verts, faces
+        wc, wr = waist_metrics(self.params)
+        self._waist_info.setText(f"{wr:.1f} mm @ {wc:.2f}")
+
+    def _reset_preview_view(self) -> None:
+        self.preview.reset_view()
+
+    def _on_toggle_opengl(self, _state: int) -> None:
+        use_gl = self._gl_cb.isChecked()
+        if self._preview_gl_cls is None:
+            self._gl_cb.setChecked(False)
+            return
+        gl_type = self._preview_gl_cls
+        currently_gl = type(self.preview).__name__ == gl_type.__name__
+        if use_gl == currently_gl:
+            return
+        wire = self._wire_cb.isChecked()
+        new_preview = gl_type() if use_gl else self._preview_mpl_cls()
+        new_preview.set_wireframe(wire)
+        if self._last_verts is not None and self._last_faces is not None:
+            new_preview.set_mesh(self._last_verts, self._last_faces)
+        idx = self._splitter.indexOf(self.preview)
+        self._splitter.replaceWidget(idx, new_preview)
+        self.preview.deleteLater()
+        self.preview = new_preview
+        new_preview.show()
+
+    def _apply_params_to_ui(self, p: GourdParams) -> None:
+        p = p.clamp()
+        self._height.blockSignals(True)
+        for w in self._mm_dimension_spins():
+            w.blockSignals(True)
+        try:
+            self._height.setValue(p.height)
+            self._lower_r.setValue(p.lower_radius)
+            self._upper_r.setValue(p.upper_radius)
+            self._lower_c.setValue(p.lower_center)
+            self._upper_c.setValue(p.upper_center)
+            self._neck_r.setValue(p.neck_radius)
+            self._neck_top.setValue(p.neck_top_radius)
+            self._neck_len.setValue(p.neck_length)
+            self._radial.setValue(p.radial_segments)
+            self._profile.setValue(p.profile_segments)
+            self._last_height = float(p.height)
+        finally:
+            self._height.blockSignals(False)
+            for w in self._mm_dimension_spins():
+                w.blockSignals(False)
+        self._rebuild_mesh()
+
+    def _apply_decorative_preset(self) -> None:
+        from reference_fit import fitted_photo_preset
+
+        self._apply_params_to_ui(fitted_photo_preset())  # reads assets/fitted_params.json when present
+
+    def _fit_params_from_image(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择葫芦参考图",
+            str(Path(__file__).resolve().parent / "assets"),
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not path:
+            return
+        try:
+            p, err = fit_gourd_params(path, ref_height_mm=self._height.value())
+        except (ValueError, RuntimeError) as e:
+            QMessageBox.warning(self, "拟合失败", str(e))
+            return
+        self._apply_params_to_ui(p)
+        QMessageBox.information(
+            self,
+            "拟合完成",
+            f"已根据图片轮廓搜索参数（轮廓误差≈{err:.3f}，越小越好）。\n细腰由两球交集自动产生，可微调球心与半径。",
+        )
 
     def _export_stl(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "导出 STL", "hulu.stl", "STL (*.stl)")
@@ -223,7 +387,8 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    win = MainWindow()
+    preview_cls = _preview_widget_class()
+    win = MainWindow(preview_cls)
     win.show()
     return app.exec_()
 

@@ -1,0 +1,15 @@
+{
+  "height": 200.0,
+  "lower_radius": 80.0,
+  "upper_radius": 56.5,
+  "neck_radius": 8.550058769311347,
+  "neck_length": 44.0,
+  "neck_top_radius": 4.515,
+  "lower_center": 0.38,
+  "upper_center": 0.6000000000000001,
+  "lower_stretch": 1.0,
+  "upper_stretch": 1.2200000000000002,
+  "auto_sphere_layout": false,
+  "radial_segments": 80,
+  "profile_segments": 160
+}
