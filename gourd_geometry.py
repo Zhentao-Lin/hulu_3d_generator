@@ -1,4 +1,7 @@
-"""Parametric葫芦: ①下肚球 ∩ ②上肚球 ∩ ③颈台（轴对称）。"""
+"""Parametric葫芦: 三段轮廓（下椭圆 + 上椭圆 + 颈）旋转成 3D。
+
+断开时自动把上段下移，保证轮廓始终连续。
+"""
 
 from __future__ import annotations
 
@@ -11,38 +14,112 @@ from typing import List, Tuple
 import numpy as np
 
 
+def _lobe_poles(
+    center_frac: float,
+    radius: float,
+    stretch: float,
+    height: float,
+    stretch_north: float | None = None,
+) -> Tuple[float, float]:
+    """Return (south_y, north_y) of an elliptical lobe (optional asymmetric north)."""
+    a_s = max(radius * stretch, 1e-6)
+    a_n = max(radius * (stretch if stretch_north is None else stretch_north), 1e-6)
+    y_c = center_frac * height
+    return y_c - a_s, y_c + a_n
+
+
 def layout_sphere_centers(p: "GourdParams") -> Tuple[float, float]:
-    """球心：细腰约在 0.49h，上肚赤道偏高以接颈台。"""
+    """推荐球心：细腰约在 0.40h，上肚接颈。"""
     h = max(p.height, 1e-6)
     lo_r = p.lower_radius * p.lower_stretch
     up_r = p.upper_radius * p.upper_stretch
-    waist_y = _waist_height_y(p)
-    lo_y = waist_y - lo_r * 0.46
-    up_y = waist_y + up_r * 0.42
-    lo_y = max(lo_r * 0.42, lo_y)
-    up_y = min(h - p.neck_length - up_r * 0.28, up_y)
-    up_y = max(waist_y + up_r * 0.08, up_y)
+    waist_y = 0.40 * h
+    lo_y = waist_y - lo_r * 0.42
+    up_y = waist_y + up_r * 0.40
+    lo_y = max(lo_r * 0.40, lo_y)
+    # 全部相对高度/半径，保证改总高时等比
+    up_y = min(h - max(p.neck_length, 0.10 * h) - up_r * 0.20, up_y)
     return (
-        float(np.clip(lo_y / h, 0.30, 0.44)),
-        float(np.clip(up_y / h, 0.52, 0.66)),
+        float(np.clip(lo_y / h, 0.14, 0.40)),
+        float(np.clip(up_y / h, 0.42, 0.70)),
     )
+
+
+def _auto_connect_parts(p: "GourdParams") -> "GourdParams":
+    """若上肚与下肚/颈脱节，把上段整体下移直到重叠连接。"""
+    h = p.height
+    # 重叠带随半径缩放（禁止固定 mm，否则改总高会破坏等比）
+    overlap = min(p.lower_radius, p.upper_radius) * 0.12
+
+    lo_c = p.lower_center
+    up_c = p.upper_center
+    up_north_st = getattr(p, "upper_north_stretch", p.upper_stretch * 1.35)
+    lo_south, lo_north = _lobe_poles(lo_c, p.lower_radius, p.lower_stretch, h)
+    up_south, up_north = _lobe_poles(up_c, p.upper_radius, p.upper_stretch, h, up_north_st)
+
+    # 上肚南极必须伸进下肚北极以下（形成重叠带）
+    if up_south > lo_north - overlap:
+        need_south = lo_north - overlap
+        axis_up = p.upper_radius * p.upper_stretch
+        # 下移上肚：center = need_south + axis
+        up_c = (need_south + axis_up) / h
+        up_c = float(np.clip(up_c, lo_c + 0.12, 0.72))
+        up_south, up_north = _lobe_poles(up_c, p.upper_radius, p.upper_stretch, h, up_north_st)
+        # 若仍不够，继续下移直到重叠或贴住下球心上限
+        guard = 0
+        while up_south > lo_north - overlap and guard < 40:
+            up_c -= 0.01
+            if up_c <= lo_c + 0.10:
+                up_c = lo_c + 0.10
+                break
+            up_south, up_north = _lobe_poles(up_c, p.upper_radius, p.upper_stretch, h, up_north_st)
+            guard += 1
+
+    p = replace(p, lower_center=lo_c, upper_center=float(np.clip(up_c, 0.14, 0.72)))
+
+    # 颈根必须落在上肚北半球内（不能悬空）
+    _, up_north = _lobe_poles(
+        p.upper_center, p.upper_radius, p.upper_stretch, h, getattr(p, "upper_north_stretch", up_north_st)
+    )
+    attach = _stem_attach_y(p)
+    if attach > up_north - 0.005 * h:
+        attach = up_north - max(0.02 * h, p.upper_radius * 0.08)
+    neck = float(np.clip(h - attach, 0.04 * h, h * 0.45))
+    p = replace(p, neck_length=neck)
+
+    # 葫芦口不超过附着处上肚；梗可以远细于口
+    r_sh = _upper_solid_radius(h - neck, p)
+    if r_sh > 1e-6:
+        n_r = min(p.neck_radius, r_sh * 0.98)
+        n_top = min(p.neck_top_radius, n_r * 0.55)
+        p = replace(p, neck_radius=n_r, neck_top_radius=n_top)
+    return p
 
 
 @dataclass
 class GourdParams:
     height: float = 200.0
-    lower_radius: float = 68.0
+    lower_radius: float = 66.0
     upper_radius: float = 42.0
-    neck_radius: float = 6.5
-    neck_length: float = 40.0
-    neck_top_radius: float = 4.5
-    lower_center: float = 0.38
-    upper_center: float = 0.54
-    lower_stretch: float = 1.0
-    upper_stretch: float = 1.18
-    auto_sphere_layout: bool = True
-    radial_segments: int = 80
-    profile_segments: int = 160
+    # neck_radius = 葫芦口；neck_top_radius = 梗顶；mouth_ratio = 口段占颈长比例
+    neck_radius: float = 4.0
+    neck_length: float = 55.0
+    neck_top_radius: float = 2.2
+    mouth_ratio: float = 0.42
+    lower_center: float = 0.18
+    upper_center: float = 0.50
+    # 角度深度：>1 更瘦长，<1 更扁圆
+    lower_stretch: float = 0.90
+    upper_stretch: float = 0.94
+    # 上肚北半球额外拉长（>1 时肩→颈更接近实拍细长弧，而非对称椭圆）
+    upper_north_stretch: float = 1.35
+    # 底部裁切：从底往上裁掉的高度比例（0=不裁）
+    bottom_crop: float = 0.0
+    auto_sphere_layout: bool = False
+    # 断开时自动下移上段以保持连接
+    auto_connect: bool = True
+    radial_segments: int = 96
+    profile_segments: int = 180
 
     @staticmethod
     def reference_photo_preset() -> "GourdParams":
@@ -60,15 +137,19 @@ class GourdParams:
 
     def clamp(self) -> "GourdParams":
         h = max(40.0, float(self.height))
-        neck = min(max(8.0, float(self.neck_length)), h * 0.35)
-        lo_r = max(5.0, float(self.lower_radius))
-        up_r = max(5.0, float(self.upper_radius))
-        n_r = max(2.0, min(float(self.neck_radius), up_r * 0.9))
-        n_top = max(1.5, min(float(self.neck_top_radius), n_r * 0.98))
-        lo_st = float(np.clip(self.lower_stretch, 0.9, 1.2))
-        up_st = float(np.clip(self.upper_stretch, 0.95, 1.35))
-        lo_c = float(np.clip(self.lower_center, 0.22, 0.48))
-        up_c = float(np.clip(self.upper_center, 0.48, 0.72))
+        # 线性尺寸下限随高度比例，避免改总高时被固定 mm 卡死而破等比
+        neck = min(max(0.04 * h, float(self.neck_length)), h * 0.45)
+        lo_r = max(0.025 * h, float(self.lower_radius))
+        up_r = max(0.025 * h, float(self.upper_radius))
+        n_r = max(0.015 * h, min(float(self.neck_radius), up_r * 0.65))
+        n_top = max(0.006 * h, min(float(self.neck_top_radius), n_r * 0.65))
+        mouth = float(np.clip(getattr(self, "mouth_ratio", 0.42), 0.22, 0.65))
+        lo_st = float(np.clip(self.lower_stretch, 0.70, 1.40))
+        up_st = float(np.clip(self.upper_stretch, 0.70, 1.40))
+        up_n = float(np.clip(getattr(self, "upper_north_stretch", 1.35), 0.90, 2.40))
+        lo_c = float(np.clip(self.lower_center, 0.08, 0.48))
+        up_c = float(np.clip(self.upper_center, 0.30, 0.75))
+        crop = float(np.clip(self.bottom_crop, 0.0, 0.25))
         base = GourdParams(
             height=h,
             lower_radius=lo_r,
@@ -76,23 +157,35 @@ class GourdParams:
             neck_radius=n_r,
             neck_length=neck,
             neck_top_radius=n_top,
+            mouth_ratio=mouth,
             lower_center=lo_c,
             upper_center=up_c,
             lower_stretch=lo_st,
             upper_stretch=up_st,
+            upper_north_stretch=up_n,
+            bottom_crop=crop,
             auto_sphere_layout=bool(self.auto_sphere_layout),
+            auto_connect=bool(self.auto_connect),
             radial_segments=int(np.clip(self.radial_segments, 12, 128)),
             profile_segments=int(np.clip(self.profile_segments, 24, 200)),
         )
+        # crop=0：抬高下球心，让南极落在 y=0，避免“没裁却缺一大块底”
+        if base.bottom_crop <= 1e-6:
+            min_lo_c = (base.lower_radius * base.lower_stretch) / h
+            if base.lower_center < min_lo_c:
+                base = replace(base, lower_center=float(np.clip(min_lo_c, 0.08, 0.48)))
         if base.auto_sphere_layout:
             lo_c, up_c = layout_sphere_centers(base)
             base = replace(base, lower_center=lo_c, upper_center=up_c)
-        y_neck = h - neck
-        r_shoulder = _body_radius(y_neck, base)
-        if r_shoulder > 1.0:
-            n_r = min(n_r, r_shoulder * 0.98)
-            n_top = min(n_top, n_r * 0.78)
-            base = replace(base, neck_radius=n_r, neck_top_radius=n_top)
+            if base.bottom_crop <= 1e-6:
+                min_lo_c = (base.lower_radius * base.lower_stretch) / h
+                if base.lower_center < min_lo_c:
+                    base = replace(base, lower_center=float(np.clip(min_lo_c, 0.08, 0.48)))
+        if base.auto_connect:
+            base = _auto_connect_parts(base)
+        else:
+            attach = _stem_attach_y(base)
+            base = replace(base, neck_length=float(np.clip(h - attach, 0.04 * h, h * 0.45)))
         return base
 
 
@@ -101,9 +194,21 @@ def _smoothstep(t: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _ellipsoid_lobe(y: float, y_center: float, equator_r: float, stretch: float) -> float:
-    stretch = max(0.85, stretch)
-    axis_h = equator_r * stretch
+def _smootherstep(t: float) -> float:
+    t = float(np.clip(t, 0.0, 1.0))
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+
+def _ellipsoid_lobe(
+    y: float,
+    y_center: float,
+    equator_r: float,
+    stretch_south: float,
+    stretch_north: float | None = None,
+) -> float:
+    stretch_south = max(0.70, stretch_south)
+    stretch_north = max(0.70, stretch_south if stretch_north is None else stretch_north)
+    axis_h = equator_r * (stretch_north if y >= y_center else stretch_south)
     dy = (y - y_center) / max(axis_h, 1e-6)
     if abs(dy) >= 1.0:
         return 0.0
@@ -115,27 +220,63 @@ def _lower_solid_radius(y: float, p: GourdParams) -> float:
 
 
 def _upper_solid_radius(y: float, p: GourdParams) -> float:
-    return _ellipsoid_lobe(y, p.upper_center * p.height, p.upper_radius, p.upper_stretch)
+    return _ellipsoid_lobe(
+        y,
+        p.upper_center * p.height,
+        p.upper_radius,
+        p.upper_stretch,
+        getattr(p, "upper_north_stretch", p.upper_stretch * 1.35),
+    )
+
+
+def _smooth_max(a: float, b: float, k: float) -> float:
+    if k <= 1e-6:
+        return max(a, b)
+    h = float(np.clip(0.5 + 0.5 * (a - b) / k, 0.0, 1.0))
+    return a * h + b * (1.0 - h) + k * h * (1.0 - h)
+
+
+def _union_radius(rl: float, ru: float, p: GourdParams) -> float:
+    k = min(p.lower_radius, p.upper_radius) * 0.16
+    return _smooth_max(rl, ru, k)
 
 
 def _waist_height_y(p: GourdParams) -> float:
-    """细腰所在高度（mm）：布局用 0.49h，与实拍腰位对齐。"""
     h = p.height
-    lo_r = p.lower_radius * p.lower_stretch
-    up_r = p.upper_radius * p.upper_stretch
-    frac = 0.49 + 0.035 * (lo_r - up_r) / max(lo_r + up_r, 1e-6)
-    return float(np.clip(frac, 0.46, 0.53)) * h
+    y0 = min(p.lower_center, p.upper_center) * h
+    y1 = max(p.lower_center, p.upper_center) * h
+    if y1 - y0 < 0.005 * h:
+        return 0.40 * h
+    best_y = 0.5 * (y0 + y1)
+    best_r = 1e9
+    for i in range(64):
+        y = y0 + (y1 - y0) * i / 63.0
+        rl = _lower_solid_radius(y, p)
+        ru = _upper_solid_radius(y, p)
+        if rl <= 0.0 and ru <= 0.0:
+            continue
+        if ru <= 0.0:
+            r = rl
+        elif rl <= 0.0:
+            r = ru
+        else:
+            r = _union_radius(rl, ru, p)
+        if 0.0 < r < best_r:
+            best_r = r
+            best_y = y
+    return float(best_y)
 
 
-def _neck_solid_radius(y: float, p: GourdParams) -> float:
-    h = p.height
-    y0 = h - p.neck_length
-    if y < y0:
-        return float("inf")
-    if y > h:
-        return 0.0
-    u = (y - y0) / max(p.neck_length, 1e-6)
-    return p.neck_radius + (p.neck_top_radius - p.neck_radius) * _smoothstep(u)
+def _stem_attach_y(p: GourdParams) -> float:
+    """上肚接到葫芦口：目标半径≈口半径，沿北半球椭圆弧圆滑过渡。"""
+    y_c = p.upper_center * p.height
+    north = getattr(p, "upper_north_stretch", p.upper_stretch * 1.35)
+    axis = max(p.upper_radius * north, 1e-6)
+    r_eq = max(p.upper_radius, 1e-6)
+    # 口半径相对上肚：约 0.22–0.40，避免过早折进细梗
+    target = float(np.clip(p.neck_radius, r_eq * 0.20, r_eq * 0.42))
+    dy = axis * math.sqrt(max(0.0, 1.0 - (target / r_eq) ** 2))
+    return float(min(y_c + dy, y_c + axis * 0.94))
 
 
 def _body_radius(y: float, p: GourdParams) -> float:
@@ -147,45 +288,60 @@ def _body_radius(y: float, p: GourdParams) -> float:
         return rl
     if rl <= 0.0:
         return ru
-
-    r_int = min(rl, ru)
-    y_w = _waist_height_y(p)
-    band = max(5.0, p.height * 0.032)
-    y_lo_top = p.lower_center * p.height + p.lower_radius * p.lower_stretch
-
-    # 下球已越过北点时不再用极小的 rl 勒出断层，上肚包络接管
-    if y > y_lo_top and rl < ru * 0.35:
-        return ru
-
-    if y < y_w - band:
-        return rl
-    if y > y_w + band:
-        return r_int
-
-    u = (y - (y_w - band)) / (2.0 * band)
-    u = _smoothstep(float(np.clip(u, 0.0, 1.0)))
-    return rl * (1.0 - u) + r_int * u
+    return _union_radius(rl, ru, p)
 
 
-def radius_at_y(y: float, p: GourdParams) -> float:
-    p = p.clamp()
+def radius_at_y(y: float, p: GourdParams, *, already_clamped: bool = False) -> float:
+    if not already_clamped:
+        p = p.clamp()
+    h = p.height
+    y_crop = p.bottom_crop * h
+    if y < y_crop - 1e-9:
+        return 0.0
+
     r = _body_radius(y, p)
-    y_neck = p.height - p.neck_length
-    rn = _neck_solid_radius(y, p)
-    if math.isfinite(rn):
-        neck_blend = max(6.0, p.height * 0.065)
-        if y >= y_neck:
-            r = min(r, rn) if r > 0.0 else rn
-        elif y >= y_neck - neck_blend and r > 0.0:
-            t = _smoothstep((y - (y_neck - neck_blend)) / neck_blend)
-            r = r * (1.0 - t) + min(r, rn) * t
+    y_neck = h - p.neck_length
+    ru = _upper_solid_radius(y, p)
 
-    bottom_band = max(2.5, p.height * 0.025)
-    if y < bottom_band and r > 0.0:
-        flat = _lower_solid_radius(0.0, p)
-        if flat > 0.5:
-            t = _smoothstep(1.0 - y / bottom_band)
-            r = r * (1.0 - t) + flat * 0.98 * t
+    # 上肚北半球：尽量沿椭圆，肩→口用较长圆滑混接
+    if y >= p.upper_center * h and ru > 0.0:
+        r = max(r, ru)
+
+    mouth_r = max(p.neck_radius, 1e-6)
+    stem_r = max(p.neck_top_radius, 1e-6)
+    mouth_ratio = float(np.clip(getattr(p, "mouth_ratio", 0.42), 0.15, 0.70))
+    north = getattr(p, "upper_north_stretch", p.upper_stretch * 1.35)
+    # 混接拉长，减少上半身折肩
+    blend = max(p.upper_radius * north * 0.28, 0.06 * h)
+    t0 = y_neck - blend
+    if y >= t0:
+        body = max(r, ru) if ru > 0.0 else r
+        if body <= 1e-6:
+            body = max(mouth_r * 1.25, _upper_solid_radius(max(t0, p.upper_center * h), p))
+        if y <= y_neck:
+            t = _smootherstep((y - t0) / max(y_neck - t0, 1e-6))
+            r = body * (1.0 - t) + mouth_r * t
+        else:
+            u = (y - y_neck) / max(h - y_neck, 1e-6)
+            # 前段：葫芦口平台（略收）；后段：骤收到细梗
+            if u <= mouth_ratio:
+                local = u / max(mouth_ratio, 1e-6)
+                # 口段保持粗，末端略收到 0.95*口半径
+                r = mouth_r * (1.0 - 0.05 * _smootherstep(local))
+            else:
+                local = (u - mouth_ratio) / max(1.0 - mouth_ratio, 1e-6)
+                r_mouth_end = mouth_r * 0.95
+                # 实拍口→梗在很短高度内骤收：梗段前 ~18% 内落到梗径
+                drop = _smootherstep(float(np.clip(local / 0.18, 0.0, 1.0)))
+                r = r_mouth_end + (stem_r - r_mouth_end) * drop
+
+    # 有裁切时：底面用裁切平面上的椭圆弦半径（平底圆盘），与侧影宽底一致
+    if y_crop > 1e-6 and y <= y_crop + max(0.012 * h, 2.0):
+        flat = _body_radius(y_crop + 1e-4 * h, p)
+        if flat > 1e-6:
+            band = max(0.012 * h, 2.0)
+            u = _smootherstep(1.0 - (y - y_crop) / band)
+            r = r * (1.0 - u) + flat * u
 
     return max(0.0, r)
 
@@ -193,10 +349,16 @@ def radius_at_y(y: float, p: GourdParams) -> float:
 def waist_metrics(p: GourdParams, samples: int = 400) -> Tuple[float, float]:
     p = p.clamp()
     h = p.height
-    y0 = h * 0.36
-    y1 = h * 0.62
+    y0 = min(p.lower_center, p.upper_center) * h
+    y1 = max(p.lower_center, p.upper_center) * h
+    if y1 - y0 < 0.01 * h:
+        y0, y1 = h * 0.28, h * 0.55
     ys = np.linspace(y0, y1, samples)
     rs = np.array([_body_radius(float(y), p) for y in ys], dtype=np.float64)
+    valid = rs > 1e-6
+    if not np.any(valid):
+        return 0.40, 0.0
+    ys, rs = ys[valid], rs[valid]
     idx = int(np.argmin(rs))
     return float(ys[idx] / h), float(rs[idx])
 
@@ -204,15 +366,20 @@ def waist_metrics(p: GourdParams, samples: int = 400) -> Tuple[float, float]:
 def sample_profile(p: GourdParams) -> Tuple[np.ndarray, np.ndarray]:
     p = p.clamp()
     n = p.profile_segments
+    y0 = p.bottom_crop * p.height
     t = np.linspace(0.0, 1.0, n + 1)
     y_w, _ = waist_metrics(p, samples=160)
-    # 细腰附近稍密采样，避免硬 min 相交处的三角面抖动
-    warp = np.exp(-((t - y_w) / 0.06) ** 2)
-    warp = warp / max(warp.max(), 1e-6) * 0.12
+    y_neck = 1.0 - p.neck_length / max(p.height, 1e-6)
+    warp = np.exp(-((t - y_w) / 0.06) ** 2) * 0.10
+    warp += np.exp(-((t - y_neck) / 0.05) ** 2) * 0.12
+    warp = warp / max(warp.max(), 1e-6) * 0.14
     tc = np.linspace(0.0, 1.0, n + 1) + warp
     tc = (tc - tc.min()) / max(tc.max() - tc.min(), 1e-6)
-    ys = tc * p.height
+    ys = y0 + tc * (p.height - y0)
     rs = np.array([radius_at_y(float(y), p) for y in ys], dtype=np.float64)
+    # 裁切底面：第一圈用平底半径，避免尖底
+    if p.bottom_crop > 1e-4 and len(rs) > 0:
+        rs[0] = max(rs[0], radius_at_y(float(y0 + 0.5), p))
     return ys, rs
 
 
@@ -295,7 +462,7 @@ def export_stl(path: str, vertices: np.ndarray, faces: np.ndarray) -> None:
 def export_obj(path: str, vertices: np.ndarray, faces: np.ndarray) -> None:
     normals = compute_vertex_normals(vertices, faces)
     with open(path, "w", encoding="utf-8") as f:
-        f.write("# Hulu gourd — sphere ∩ sphere ∩ neck\n")
+        f.write("# Hulu gourd — lower ∪ upper + neck (auto-connect)\n")
         for v in vertices:
             f.write(f"v {v[0]:.6f} {v[1]:.6f} {v[2]:.6f}\n")
         for n in normals:

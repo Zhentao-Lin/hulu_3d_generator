@@ -91,7 +91,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("葫芦 3D 模型生成器")
         self.resize(1100, 720)
 
-        self.params = GourdParams()
+        self.params = GourdParams.reference_photo_preset()
         self._preview_mpl_cls = GourdMplWidget
         self._preview_gl_cls: Optional[Type[QWidget]] = None
         if opengl_available():
@@ -114,6 +114,7 @@ class MainWindow(QMainWindow):
         self._wire_cb.stateChanged.connect(lambda _: self.preview.set_wireframe(self._wire_cb.isChecked()))
         self._last_height = float(self.params.height)
         self._connect_param_signals()
+        self._apply_params_to_ui(self.params)
         self._rebuild_mesh()
 
     def _build_control_panel(self) -> QWidget:
@@ -132,23 +133,31 @@ class MainWindow(QMainWindow):
         size_form.addRow("总高度", self._height)
         form_outer.addWidget(size_box)
 
-        lower_box = QGroupBox("① 下肚球（实体）")
+        lower_box = QGroupBox("① 下肚（椭圆）")
         lower_form = QFormLayout(lower_box)
-        self._lower_r = _spin(10, 120, self.params.lower_radius, 1, 2)
-        self._lower_c = _spin(0.20, 0.42, self.params.lower_center, 2, 0.02)
+        self._lower_r = _spin(5, 200, self.params.lower_radius, 1, 2)
+        self._lower_c = _spin(0.10, 0.45, self.params.lower_center, 2, 0.02)
+        self._lower_st = _spin(0.70, 1.40, self.params.lower_stretch, 2, 0.02)
         lower_form.addRow("下肚半径", self._lower_r)
         lower_form.addRow("球心高度 (0–1)", self._lower_c)
+        lower_form.addRow("角度深度", self._lower_st)
         form_outer.addWidget(lower_box)
 
-        upper_box = QGroupBox("② 上肚球（实体）")
+        upper_box = QGroupBox("② 上肚（椭圆）")
         upper_form = QFormLayout(upper_box)
-        self._upper_r = _spin(10, 120, self.params.upper_radius, 1, 2)
-        self._upper_c = _spin(0.46, 0.62, self.params.upper_center, 2, 0.02)
+        self._upper_r = _spin(5, 200, self.params.upper_radius, 1, 2)
+        self._upper_c = _spin(0.30, 0.75, self.params.upper_center, 2, 0.02)
+        self._upper_st = _spin(0.70, 1.40, self.params.upper_stretch, 2, 0.02)
+        self._upper_north = _spin(
+            0.90, 2.40, getattr(self.params, "upper_north_stretch", 1.35), 2, 0.05
+        )
         upper_form.addRow("上肚半径", self._upper_r)
         upper_form.addRow("球心高度 (0–1)", self._upper_c)
+        upper_form.addRow("角度深度", self._upper_st)
+        upper_form.addRow("北半球拉长", self._upper_north)
         form_outer.addWidget(upper_box)
 
-        waist_box = QGroupBox("细腰（①∩② 自动产生）")
+        waist_box = QGroupBox("细腰（①∪②，断开时自动下移连接）")
         waist_form = QFormLayout(waist_box)
         self._waist_info = QLabel("—")
         self._waist_info.setStyleSheet("color: #444;")
@@ -162,20 +171,35 @@ class MainWindow(QMainWindow):
         form_outer.addWidget(preset_btn)
         form_outer.addWidget(fit_btn)
 
-        self._auto_center_cb = QCheckBox("自动球心（按半径摆放，推荐）")
+        self._auto_center_cb = QCheckBox("自动球心（按半径摆放）")
         self._auto_center_cb.setChecked(self.params.auto_sphere_layout)
         self._auto_center_cb.stateChanged.connect(self._rebuild_mesh)
         form_outer.addWidget(self._auto_center_cb)
 
-        neck_box = QGroupBox("③ 颈台（圆锥 · 与上肚交集）")
+        self._auto_connect_cb = QCheckBox("自动连接（断开时上段下移）")
+        self._auto_connect_cb.setChecked(getattr(self.params, "auto_connect", True))
+        self._auto_connect_cb.setToolTip("上肚与下肚/颈脱节时，自动把上段下移直到重叠连接")
+        self._auto_connect_cb.stateChanged.connect(self._rebuild_mesh)
+        form_outer.addWidget(self._auto_connect_cb)
+
+        neck_box = QGroupBox("③ 葫芦口 + 梗")
         neck_form = QFormLayout(neck_box)
-        self._neck_r = _spin(2, 40, self.params.neck_radius, 1, 0.5)
-        self._neck_top = _spin(1.5, 30, self.params.neck_top_radius, 1, 0.5)
-        self._neck_len = _spin(8, 120, self.params.neck_length, 1, 2)
-        neck_form.addRow("颈根半径", self._neck_r)
-        neck_form.addRow("顶口半径", self._neck_top)
-        neck_form.addRow("颈长", self._neck_len)
+        self._neck_r = _spin(1, 80, self.params.neck_radius, 1, 0.5)
+        self._neck_top = _spin(1, 60, self.params.neck_top_radius, 1, 0.5)
+        # 上限随总高放开，避免改高度等比放大时被 120 卡死
+        self._neck_len = _spin(4, 200, self.params.neck_length, 1, 2)
+        self._mouth_ratio = _spin(0.22, 0.65, getattr(self.params, "mouth_ratio", 0.42), 2, 0.02)
+        neck_form.addRow("葫芦口半径", self._neck_r)
+        neck_form.addRow("梗顶半径", self._neck_top)
+        neck_form.addRow("口+梗总长", self._neck_len)
+        neck_form.addRow("口段占比", self._mouth_ratio)
         form_outer.addWidget(neck_box)
+
+        crop_box = QGroupBox("底部裁切")
+        crop_form = QFormLayout(crop_box)
+        self._bottom_crop = _spin(0.0, 0.25, getattr(self.params, "bottom_crop", 0.0), 2, 0.01)
+        crop_form.addRow("裁切高度 (0–1)", self._bottom_crop)
+        form_outer.addWidget(crop_box)
 
         mesh_box = QGroupBox("网格精度")
         mesh_form = QFormLayout(mesh_box)
@@ -235,9 +259,14 @@ class MainWindow(QMainWindow):
             self._upper_r,
             self._lower_c,
             self._upper_c,
+            self._lower_st,
+            self._upper_st,
+            self._upper_north,
             self._neck_r,
             self._neck_top,
             self._neck_len,
+            self._mouth_ratio,
+            self._bottom_crop,
         ):
             w.valueChanged.connect(self._rebuild_mesh)
         self._radial.valueChanged.connect(self._rebuild_mesh)
@@ -247,6 +276,12 @@ class MainWindow(QMainWindow):
         prev = self._last_height
         if prev > 1e-6 and abs(new_height - prev) > 1e-9:
             ratio = new_height / prev
+            # 先放宽范围，再乘比例，避免 spin 上限截断导致非等比
+            self._neck_len.setMaximum(max(200.0, new_height * 0.50))
+            self._lower_r.setMaximum(max(200.0, new_height * 0.70))
+            self._upper_r.setMaximum(max(200.0, new_height * 0.55))
+            self._neck_r.setMaximum(max(80.0, new_height * 0.25))
+            self._neck_top.setMaximum(max(60.0, new_height * 0.20))
             for w in self._mm_dimension_spins():
                 w.blockSignals(True)
                 w.setValue(w.value() * ratio)
@@ -262,24 +297,45 @@ class MainWindow(QMainWindow):
             neck_radius=self._neck_r.value(),
             neck_top_radius=self._neck_top.value(),
             neck_length=self._neck_len.value(),
+            mouth_ratio=self._mouth_ratio.value(),
             lower_center=self._lower_c.value(),
             upper_center=self._upper_c.value(),
+            lower_stretch=self._lower_st.value(),
+            upper_stretch=self._upper_st.value(),
+            upper_north_stretch=self._upper_north.value(),
+            bottom_crop=self._bottom_crop.value(),
             auto_sphere_layout=self._auto_center_cb.isChecked(),
+            auto_connect=self._auto_connect_cb.isChecked(),
             radial_segments=self._radial.value(),
             profile_segments=self._profile.value(),
         ).clamp()
 
     def _rebuild_mesh(self) -> None:
         self.params = self._read_params()
-        if self.params.auto_sphere_layout:
-            self._lower_c.blockSignals(True)
-            self._upper_c.blockSignals(True)
-            try:
-                self._lower_c.setValue(self.params.lower_center)
-                self._upper_c.setValue(self.params.upper_center)
-            finally:
-                self._lower_c.blockSignals(False)
-                self._upper_c.blockSignals(False)
+        # Sync values clamp()/auto_connect may rewrite.
+        for w in (
+            self._lower_c,
+            self._upper_c,
+            self._neck_len,
+            self._neck_r,
+            self._neck_top,
+        ):
+            w.blockSignals(True)
+        try:
+            self._lower_c.setValue(self.params.lower_center)
+            self._upper_c.setValue(self.params.upper_center)
+            self._neck_len.setValue(self.params.neck_length)
+            self._neck_r.setValue(self.params.neck_radius)
+            self._neck_top.setValue(self.params.neck_top_radius)
+        finally:
+            for w in (
+                self._lower_c,
+                self._upper_c,
+                self._neck_len,
+                self._neck_r,
+                self._neck_top,
+            ):
+                w.blockSignals(False)
         verts, faces = revolve_mesh(self.params)
         self.preview.set_mesh(verts, faces)
         self._last_verts, self._last_faces = verts, faces
@@ -311,8 +367,22 @@ class MainWindow(QMainWindow):
 
     def _apply_params_to_ui(self, p: GourdParams) -> None:
         p = p.clamp()
+        self.params = p
         self._height.blockSignals(True)
-        for w in self._mm_dimension_spins():
+        self._auto_center_cb.blockSignals(True)
+        self._auto_connect_cb.blockSignals(True)
+        for w in (
+            *self._mm_dimension_spins(),
+            self._lower_c,
+            self._upper_c,
+            self._lower_st,
+            self._upper_st,
+            self._upper_north,
+            self._mouth_ratio,
+            self._bottom_crop,
+            self._radial,
+            self._profile,
+        ):
             w.blockSignals(True)
         try:
             self._height.setValue(p.height)
@@ -320,15 +390,35 @@ class MainWindow(QMainWindow):
             self._upper_r.setValue(p.upper_radius)
             self._lower_c.setValue(p.lower_center)
             self._upper_c.setValue(p.upper_center)
+            self._lower_st.setValue(p.lower_stretch)
+            self._upper_st.setValue(p.upper_stretch)
+            self._upper_north.setValue(getattr(p, "upper_north_stretch", 1.35))
+            self._bottom_crop.setValue(p.bottom_crop)
             self._neck_r.setValue(p.neck_radius)
             self._neck_top.setValue(p.neck_top_radius)
             self._neck_len.setValue(p.neck_length)
+            self._mouth_ratio.setValue(getattr(p, "mouth_ratio", 0.42))
             self._radial.setValue(p.radial_segments)
             self._profile.setValue(p.profile_segments)
+            self._auto_center_cb.setChecked(p.auto_sphere_layout)
+            self._auto_connect_cb.setChecked(p.auto_connect)
             self._last_height = float(p.height)
         finally:
             self._height.blockSignals(False)
-            for w in self._mm_dimension_spins():
+            self._auto_center_cb.blockSignals(False)
+            self._auto_connect_cb.blockSignals(False)
+            for w in (
+                *self._mm_dimension_spins(),
+                self._lower_c,
+                self._upper_c,
+                self._lower_st,
+                self._upper_st,
+                self._upper_north,
+                self._mouth_ratio,
+                self._bottom_crop,
+                self._radial,
+                self._profile,
+            ):
                 w.blockSignals(False)
         self._rebuild_mesh()
 
@@ -355,7 +445,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "拟合完成",
-            f"已根据图片轮廓搜索参数（轮廓误差≈{err:.3f}，越小越好）。\n细腰由两球交集自动产生，可微调球心与半径。",
+            f"已根据图片轮廓搜索参数（轮廓误差≈{err:.3f}，越小越好）。\n细腰由两球并集自然形成，可微调球心与半径。",
         )
 
     def _export_stl(self) -> None:
